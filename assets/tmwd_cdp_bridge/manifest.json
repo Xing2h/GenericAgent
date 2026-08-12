@@ -12,7 +12,9 @@
     "alarms",
     "declarativeNetRequest",
     "management",
-    "contentSettings"
+    "storage",
+    "contentSettings",
+    "windows"
   ],
   "host_permissions": ["<all_urls>"],
   "background": {

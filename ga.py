@@ -1,4 +1,4 @@
-import sys, os, re, json, time, threading, importlib, webbrowser
+import sys, os, re, json, time, threading, importlib
 from datetime import datetime
 from pathlib import Path
 import tempfile, traceback, subprocess, itertools, collections, difflib, shutil
@@ -105,15 +105,87 @@ def ask_user(question, candidates=None):
 
 import simphtml
 driver = None
+
+def _launch_workspace_browser():
+    """Bootstrap GA 专属浏览器；绝不使用 OS 默认浏览器或抢占焦点。
+
+    仅使用 Chrome for Testing（独立实例 + --load-extension + 独立 profile）：
+    - 绝不启动用户正式 Chrome（单实例复用会在用户前台窗口开新标签弹窗，历史事故根因）
+    - 窗口最小化 + 屏幕外定位，物理上无法打扰用户
+    """
+    cft = os.path.join(script_dir, 'temp', 'cft_chrome', 'chrome-win64', 'chrome.exe')
+    profile = os.path.join(script_dir, 'temp', 'ga_cft_profile')
+    ext_dir = os.path.join(script_dir, 'assets', 'tmwd_cdp_bridge')
+    if not os.path.isfile(cft):
+        raise FileNotFoundError("Chrome for Testing 缺失: " + cft)
+    if not os.path.isdir(ext_dir):
+        raise FileNotFoundError("TMWD扩展目录缺失: " + ext_dir)
+    startupinfo = None
+    creationflags = 0
+    if os.name == 'nt':
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 0
+        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    subprocess.Popen(
+        [cft, '--start-minimized', '--window-position=-32000,-32000', '--window-size=1280,800',
+         '--no-first-run', '--no-default-browser-check',
+         '--user-data-dir=' + profile, '--load-extension=' + ext_dir,
+         'https://www.google.com/?ga_workspace_bootstrap=1'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        startupinfo=startupinfo, creationflags=creationflags)
+
 def first_init_driver():
     global driver
     from TMWebDriver import TMWebDriver
     driver = TMWebDriver()
-    for i in range(7):
-        time.sleep(2)
-        sess = driver.get_all_sessions()
-        if len(sess) > 0: break
-        if i == 4: webbrowser.open("https://example.com")
+    last_error = None
+    launched = False
+    for i in range(12):
+        try:
+            driver.ensure_workspace()
+            return
+        except Exception as e:
+            last_error = e
+        if i == 4 and not launched:
+            _launch_workspace_browser()
+            launched = True
+        time.sleep(1)
+    raise RuntimeError(f"无法建立GA专属浏览器工作区: {last_error}")
+
+def _cft_alive():
+    """True if any Chrome-for-Testing process with the GA profile is running."""
+    try:
+        out = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             "(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object {$_.CommandLine -match 'ga_cft_profile'} | Measure-Object).Count"],
+            capture_output=True, text=True, timeout=20)
+        return out.returncode == 0 and out.stdout.strip().isdigit() and int(out.stdout.strip()) > 0
+    except Exception:
+        return True  # 探测失败时不盲目重启
+
+def _prepare_web_session(switch_tab_id=None):
+    """Ensure isolation and choose a logical target without activating any window."""
+    global driver
+    if driver is None:
+        first_init_driver()
+    try:
+        workspace = driver.ensure_workspace()
+    except Exception:
+        # auto-heal: 扩展通道失效且Cft进程已死 → 重启专属浏览器后重试一次
+        # （绝不启动用户正式Chrome，见 _launch_workspace_browser 注释）
+        if not _cft_alive():
+            _launch_workspace_browser()
+            time.sleep(3)
+        workspace = driver.ensure_workspace()
+    workspace_id = str(workspace['id'])
+    session_ids = {str(s['id']) for s in driver.get_all_sessions()}
+    target_id = str(switch_tab_id) if switch_tab_id is not None else workspace_id
+    if target_id not in session_ids:
+        raise ValueError(f"指定标签页 {target_id} 不可用；拒绝回退到其他标签页")
+    driver.workspace_session_id = workspace_id
+    driver.default_session_id = target_id
+    return workspace_id, target_id
 
 def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000):
     """获取当前页面的简化HTML内容和标签页列表。注意：简化过程会过滤边栏、浮动元素等非主体内容。
@@ -121,22 +193,20 @@ def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000)
     switch_tab_id: 可选参数，如果提供，则在扫描前切换到该标签页。
     应当多用execute_js，少全量观察html"""
     global driver
+    workspace_id = None
     try:
-        if driver is None: first_init_driver()
-        if len(driver.get_all_sessions()) == 0:
-            return {"status": "error", "msg": "没有可用的浏览器标签页，查L3记忆分析原因。"}
+        workspace_id, target_id = _prepare_web_session(switch_tab_id)
         tabs = []
         for sess in driver.get_all_sessions(): 
             sess.pop('connected_at', None)
             sess.pop('type', None)
             sess['url'] = sess.get('url', '')[:50] + ("..." if len(sess.get('url', '')) > 50 else "")
             tabs.append(sess)
-        if switch_tab_id: driver.default_session_id = switch_tab_id
         result = {
             "status": "success",
             "metadata": {
                 "tabs_count": len(tabs), "tabs": tabs,
-                "active_tab": driver.default_session_id
+                "active_tab": target_id
             }
         }
         if not tabs_only: 
@@ -145,6 +215,9 @@ def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000)
         return result
     except Exception as e:
         return {"status": "error", "msg": format_error(e)}
+    finally:
+        if driver is not None and workspace_id is not None:
+            driver.default_session_id = workspace_id
     
 def format_error(e):
     exc_type, exc_value, exc_traceback = sys.exc_info()
@@ -166,15 +239,17 @@ def log_memory_access(path):
     with open(stats_file, 'w', encoding='utf-8') as f: json.dump(stats, f, indent=2, ensure_ascii=False)
 
 def web_execute_js(script, switch_tab_id=None, no_monitor=False):
-    """执行 JS 脚本来控制浏览器，并捕获结果和页面变化"""
+    """在逻辑指定标签页执行JS；不激活浏览器窗口。"""
     global driver
+    workspace_id = None
     try:
-        if driver is None: first_init_driver()
-        if len(driver.get_all_sessions()) == 0: return {"status": "error", "msg": "没有可用的浏览器标签页，查L3记忆分析原因。"}
-        if switch_tab_id: driver.default_session_id = switch_tab_id
-        result = simphtml.execute_js_rich(script, driver, no_monitor=no_monitor)
-        return result
-    except Exception as e: return {"status": "error", "msg": format_error(e)}
+        workspace_id, _ = _prepare_web_session(switch_tab_id)
+        return simphtml.execute_js_rich(script, driver, no_monitor=no_monitor)
+    except Exception as e:
+        return {"status": "error", "msg": format_error(e)}
+    finally:
+        if driver is not None and workspace_id is not None:
+            driver.default_session_id = workspace_id
 
 def expand_file_refs(text, base_dir=None):
     """展开文本中的 {{file:路径:起始行:结束行}} 引用为实际文件内容。

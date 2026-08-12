@@ -41,6 +41,8 @@ class TMWebDriver:
     def __init__(self, host: str = '127.0.0.1', port: int = 18765):  
         self.host, self.port = host, port
         self.sessions, self.results, self.acks = {}, {}, {}
+        self.extension_client = None
+        self.workspace_session_id = None
         self.default_session_id = None  
         self.latest_session_id = None  
         self.is_remote = socket.socket().connect_ex((host, port+1)) == 0
@@ -95,6 +97,10 @@ class TMWebDriver:
             if data.get('cmd') == 'find_session': 
                 url_pattern = data.get('url_pattern', '')
                 return json.dumps({'r': self.find_session(url_pattern)}, ensure_ascii=False)
+            if data.get('cmd') == 'ensure_workspace':
+                try: result = self.ensure_workspace(recreate=bool(data.get('recreate', False)))
+                except Exception as e: return json.dumps({'r': {'error': str(e)}}, ensure_ascii=False)
+                return json.dumps({'r': result}, ensure_ascii=False)
             if data.get('cmd') == 'execute_js':
                 session_id = data.get('sessionId')
                 code = data.get('code')
@@ -134,6 +140,7 @@ class TMWebDriver:
                             'connected_at': time.time(), 'type': 'ws'}  
                         driver._register_client(session_id, self, session_info)  
                     elif data.get('type') in ['ext_ready', 'tabs_update']:
+                        driver.extension_client = self
                         tabs = data.get('tabs', [])
                         current_tab_ids = {str(tab['id']) for tab in tabs}
                         safe_print(f"Received tabs update: {current_tab_ids}")
@@ -158,6 +165,7 @@ class TMWebDriver:
             def connected(self): (f"New connection from {self.address}")  
             def handle_close(self): 
                 safe_print(f"WS Connection closed: {self.address}")
+                if driver.extension_client is self: driver.extension_client = None
                 driver._unregister_client(self)  
         
         self.server = WebSocketServer(self.host, self.port, JSExecutor)  
@@ -184,6 +192,50 @@ class TMWebDriver:
     def _unregister_client(self, client: WebSocket) -> None:  
         for session in self.sessions.values():
             if session.ws_client == client: session.mark_disconnected()
+
+    def _extension_command(self, command, timeout=10):
+        """Send a browser-level command through the extension service worker."""
+        client = self.extension_client
+        if client is None:
+            raise ConnectionError("浏览器扩展控制通道未连接")
+        exec_id = str(uuid.uuid4())
+        client.send_message(json.dumps({'id': exec_id, 'code': command}, ensure_ascii=False))
+        start = time.time()
+        while exec_id not in self.results:
+            if self.extension_client is not client:
+                raise ConnectionError("浏览器扩展控制通道已断开")
+            if time.time() - start > timeout:
+                raise TimeoutError(f"浏览器扩展命令 {command.get('cmd')} 在 {timeout}s 内未返回")
+            time.sleep(0.1)
+        result = self.results.pop(exec_id)
+        self.acks.pop(exec_id, None)
+        if not result['success']:
+            raise RuntimeError(result['data'])
+        return result['data']
+
+    def ensure_workspace(self, recreate=False):
+        """Create/reuse GA's minimized browser workspace and select it logically."""
+        if self.is_remote:
+            response = self._remote_cmd({'cmd': 'ensure_workspace', 'recreate': recreate}).get('r', {})
+            if response.get('error'):
+                raise RuntimeError(response['error'])
+            tab_id = response.get('id')
+            if tab_id is not None:
+                self.workspace_session_id = self.default_session_id = str(tab_id)
+            return response
+
+        result = self._extension_command({'cmd': 'workspace', 'recreate': recreate}, timeout=15)
+        if not isinstance(result, dict) or result.get('id') is None:
+            raise RuntimeError(f"扩展未返回有效工作区: {result!r}")
+        tab_id = str(result['id'])
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            session = self.sessions.get(tab_id)
+            if session and session.is_active():
+                self.workspace_session_id = self.default_session_id = tab_id
+                return result
+            time.sleep(0.1)
+        raise TimeoutError(f"GA专属工作区标签页 {tab_id} 未连接，拒绝回退到用户标签页")
     
     def execute_js(self, code, timeout=15, session_id=None) -> Any:  
         if session_id is None: session_id = self.default_session_id  
@@ -198,14 +250,8 @@ class TMWebDriver:
         if not session or not session.is_active(): 
             time.sleep(3)
             session = self.sessions.get(session_id)
-            if not session or not session.is_active(): 
-                alive_sessions = [s for s in self.sessions.values() if s.is_active()]
-                if alive_sessions:
-                    session = alive_sessions[0]  
-                    safe_print(f"会话 {session_id} 未连接，自动切换到最新活动会话: {session.id}")
-                    session_id = self.default_session_id = session.id
-                if not session or not session.is_active(): 
-                    raise ValueError(f"会话ID {session_id} 未连接")  
+            if not session or not session.is_active():
+                raise ValueError(f"会话ID {session_id} 未连接；为防误操作，拒绝自动切换到其他标签页")
 
         tp = session.type
         if tp not in ('ws', 'http', 'ext_ws'):

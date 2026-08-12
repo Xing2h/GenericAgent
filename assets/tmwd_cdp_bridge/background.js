@@ -15,10 +15,62 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
+const WORKSPACE_KEY = 'gaWorkspace';
+const WORKSPACE_URL = 'https://www.google.com/';
+const WORKSPACE_BOOTSTRAP = 'ga_workspace_bootstrap=1';
+
+async function ensureWorkspace(msg = {}) {
+  try {
+    const saved = (await chrome.storage.local.get(WORKSPACE_KEY))[WORKSPACE_KEY] || {};
+    if (!msg.recreate && saved.tabId) {
+      try {
+        const tab = await chrome.tabs.get(saved.tabId);
+        if (isScriptable(tab.url)) {
+          // The GA workspace owns this window. Keep it out of the user's way
+          // without ever activating another browser window.
+          try { await chrome.windows.update(tab.windowId, { state: 'minimized', focused: false }); } catch (_) {}
+          return { ok: true, data: { id: tab.id, windowId: tab.windowId, url: tab.url, reused: true } };
+        }
+      } catch (_) {}
+    }
+
+    // A browser launched solely for GA starts with this marker. Claim that
+    // already-minimized window instead of creating a second one.
+    const bootstrapTabs = (await chrome.tabs.query({})).filter(t => (t.url || '').includes(WORKSPACE_BOOTSTRAP));
+    if (bootstrapTabs.length) {
+      const tab = bootstrapTabs[0];
+      await chrome.storage.local.set({ [WORKSPACE_KEY]: { tabId: tab.id, windowId: tab.windowId } });
+      try { await chrome.windows.update(tab.windowId, { state: 'minimized', focused: false }); } catch (_) {}
+      return { ok: true, data: { id: tab.id, windowId: tab.windowId, url: tab.url, reused: true } };
+    }
+
+    const win = await chrome.windows.create({
+      url: msg.url || WORKSPACE_URL,
+      type: 'normal',
+      focused: false,
+      state: 'minimized'
+    });
+    const tab = win.tabs && win.tabs[0];
+    if (!tab) throw new Error('Workspace window has no tab');
+    await chrome.storage.local.set({ [WORKSPACE_KEY]: { tabId: tab.id, windowId: win.id } });
+    return { ok: true, data: { id: tab.id, windowId: win.id, url: tab.url, reused: false } };
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  }
+}
+
+async function clearWorkspaceIfRemoved(tabId) {
+  try {
+    const saved = (await chrome.storage.local.get(WORKSPACE_KEY))[WORKSPACE_KEY];
+    if (saved && saved.tabId === tabId) await chrome.storage.local.remove(WORKSPACE_KEY);
+  } catch (_) {}
+}
+
 async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'cookies') return await handleCookies(msg, sender);
   if (msg.cmd === 'cdp') return await handleCDP(msg, sender);
   if (msg.cmd === 'batch') return await handleBatch(msg, sender);
+  if (msg.cmd === 'workspace') return await ensureWorkspace(msg);
   if (msg.cmd === 'tabs') {
     try {
       if (msg.method === 'create') {
@@ -333,6 +385,59 @@ async function handleWsExec(data) {
   }
 }
 
+// --- Workspace Window Watchdog ---
+// 仅压回 GA workspace 窗口（chrome.storage 中记录或含 bootstrap 标记的窗口），
+// 绝不触碰用户正式 Chrome 等其它窗口。任何路径把 workspace 激活/还原/新建，
+// 都立即压回最小化：物理上保证不打扰用户前台工作。
+async function isWorkspaceWindow(wid) {
+  try {
+    const saved = (await chrome.storage.local.get(WORKSPACE_KEY))[WORKSPACE_KEY];
+    if (saved && saved.windowId === wid) return true;
+    const tabs = await chrome.tabs.query({ windowId: wid });
+    return tabs.some(t => (t.url || '').includes(WORKSPACE_BOOTSTRAP));
+  } catch (_) { return false; }
+}
+function forceMinimize(wid, delayMs) {
+  setTimeout(async () => {
+    if (!(await isWorkspaceWindow(wid))) return;
+    try {
+      const win = await chrome.windows.get(wid);
+      if (win && win.state !== 'minimized') {
+        await chrome.windows.update(win.id, { state: 'minimized' }).catch(() => {});
+      }
+    } catch (_) {}
+  }, delayMs);
+}
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+  forceMinimize(windowId, 300);
+});
+chrome.windows.onCreated.addListener((win) => {
+  forceMinimize(win.id, 150);
+});
+
+// 兜底巡检：任何路径把 workspace 窗口还原/新建，且早前 guard 未命中
+// （例如 bootstrap URL 尚未提交的启动竞态），SW 存活期间每 1.5s 扫一次，
+// 命中立即压回最小化。绝不触碰用户正式 Chrome（isWorkspaceWindow 限定）。
+async function sweepWorkspaceWindows() {
+  try {
+    const wins = await chrome.windows.getAll();
+    for (const w of wins) {
+      if (w.state !== 'minimized' && (await isWorkspaceWindow(w.id))) {
+        await chrome.windows.update(w.id, { state: 'minimized' }).catch(() => {});
+      }
+    }
+  } catch (_) {}
+}
+setInterval(sweepWorkspaceWindows, 1500);
+sweepWorkspaceWindows();
+// bootstrap URL 提交后再压回一次（覆盖 onCreated 时 URL 尚未就绪的竞态）
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url && changeInfo.url.includes(WORKSPACE_BOOTSTRAP)) {
+    forceMinimize(tab.windowId, 50);
+  }
+});
+
 function connectWS() {
   if (ws && ws.readyState <= 1) return; // CONNECTING or OPEN
   ws = null;
@@ -411,5 +516,8 @@ async function sendTabsUpdate() {
 chrome.tabs.onUpdated.addListener((_, changeInfo) => {
   if (changeInfo.status === 'complete') sendTabsUpdate();
 });
-chrome.tabs.onRemoved.addListener(() => sendTabsUpdate());
+chrome.tabs.onRemoved.addListener((tabId) => {
+  clearWorkspaceIfRemoved(tabId);
+  sendTabsUpdate();
+});
 chrome.tabs.onCreated.addListener(() => sendTabsUpdate());
